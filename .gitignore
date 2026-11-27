@@ -1,0 +1,9 @@
+# your downloaded course material and notes: never publish
+moodle_download/
+# the Homebrew tap is its own repo
+tap/
+.DS_Store
+__pycache__/
+*.egg-info/
+build/
+dist/
