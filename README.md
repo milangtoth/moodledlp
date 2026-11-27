@@ -11,7 +11,7 @@ brew tap milangtoth/tap https://github.com/milangtoth/tap
 brew install milangtoth/tap/moodledlp
 ```
 
-Or with Python 3.9+: `pipx install git+https://github.com/milangtoth/moodledlp`
+Or with Python 3.9+ (no other dependencies): `pipx install git+https://github.com/milangtoth/moodledlp`
 
 ## Set up (once)
 
@@ -27,8 +27,10 @@ This asks three things:
 3. **Courses.** A numbered list of your courses; current ones (no end date, or ending in the
    future) are preselected. Type numbers or course IDs, `all`, or Enter to keep the selection.
 
-Run `moodledlp --init` again any time to change the folder or courses, e.g. at the start of a
-new term. It reuses a working token unless you ask for a new one.
+To change which courses are downloaded, e.g. at the start of a new term, run
+`moodledlp --select`. It shows the list with your current selection; type the numbers you want.
+Run `moodledlp --init` again to change the download folder or log in again; it reuses a
+working token unless you ask for a new one.
 
 Logging in:
 
@@ -55,14 +57,16 @@ run `--init` again. To forget it on this computer, delete the config file.
 moodledlp --dry-run         # what is new/changed in your courses? downloads nothing
 moodledlp                   # download/update your selected courses
 moodledlp --list            # all your courses, marked [selected] / [downloaded]
+moodledlp --select          # change which courses are downloaded
 moodledlp --course ID       # just this course, this time
 ```
 
-If Moodle has a new course you haven't selected, the run says so; add it with `--init`.
+If Moodle has a new course you haven't selected, the run says so; add it with `--select`.
 
 | Flag        | Meaning                                                              |
 |-------------|----------------------------------------------------------------------|
 | `--init`    | Log in, pick the download folder and courses, and save them          |
+| `--select`  | Change which courses are downloaded                                  |
 | `--course`  | Only this course ID this time (repeat for several)                   |
 | `--all`     | Every course you're enrolled in, this time                           |
 | `--refresh` | Only courses that already have a folder in the download folder       |
@@ -124,7 +128,7 @@ and which folder each section uses).
 | `servicenotavailable` / web services disabled | Your Moodle doesn't allow the app; ask its IT desk          |
 | `ProxyError` / connection errors      | Check your connection, VPN or proxy                                  |
 | Files fail one by one                 | Re-run; finished files are skipped                                   |
-| `no courses selected`                 | Run `--init` and pick courses, or use `--course` / `--all`           |
+| `no courses selected`                 | Run `--select`, or use `--course` / `--all`                          |
 | `couldn't read assignments`           | The site doesn't allow it; their files are still downloaded as before |
 
 ## Studying with an AI tutor

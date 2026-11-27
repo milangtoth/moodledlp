@@ -6,10 +6,11 @@ Usage examples:
   moodledlp --dry-run                 # what changed in your courses?
   moodledlp                           # download/update your selected courses
   moodledlp --list                    # all your courses
+  moodledlp --select                  # change which courses are downloaded
   moodledlp --course 1234             # just this course, this time
 
 Settings are saved in $XDG_CONFIG_HOME/moodledlp/config.json (default ~/.config/...).
-Run --init again to change the folder or courses.
+Run --init again to change the folder or log in again.
 
 Changed files are re-downloaded; if you edited your copy, Moodle's version is saved next to
 it as <name>.moodle-new.<ext>. Nothing local is deleted; files no longer on Moodle are listed
@@ -27,14 +28,14 @@ import shutil
 import subprocess
 import sys
 import time
-from pathlib import Path
+import urllib.error
+import urllib.request
 from html.parser import HTMLParser
+from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, urlencode, urljoin, urlsplit, urlunsplit
 
-import requests
-
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 APP = "moodledlp"
 OLD_APP = "moodle-dl"
 MARKER = ".moodle_course_id"
@@ -142,17 +143,29 @@ def yes(prompt):
     return ask(f"{prompt} [y/N] ").lower() in ("y", "yes")
 
 
+def http_open(url, data=None, headers=None, timeout=60):
+    """Open a URL (POST when data is given); HTTP and network errors raise OSError."""
+    headers = {"User-Agent": f"{APP}/{__version__}", **(headers or {})}
+    try:
+        return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=timeout)
+    except urllib.error.HTTPError as e:
+        e.close()
+        raise OSError(f"HTTP {e.code} {e.reason}") from None
+
+
+def post_form(url, fields, timeout=60):
+    with http_open(url, urlencode(fields).encode(), timeout=timeout) as r:
+        return json.load(r)
+
+
 def public_config(base):
     """Site login settings (no login needed), or None."""
     try:
-        r = requests.post(
-            f"{base}/lib/ajax/service.php",
-            params={"info": "tool_mobile_get_public_config"},
-            json=[{"index": 0, "methodname": "tool_mobile_get_public_config", "args": {}}],
-            timeout=30,
-        )
-        d = r.json()[0]
-    except (requests.RequestException, ValueError, KeyError, IndexError, TypeError):
+        body = json.dumps([{"index": 0, "methodname": "tool_mobile_get_public_config", "args": {}}])
+        with http_open(f"{base}/lib/ajax/service.php?info=tool_mobile_get_public_config",
+                       body.encode(), {"Content-Type": "application/json"}, timeout=30) as r:
+            d = json.load(r)[0]
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
         return None
     if not isinstance(d, dict) or d.get("error") or not isinstance(d.get("data"), dict):
         return None
@@ -302,6 +315,13 @@ def setup_downloads(base, token, info, site):
     site["out"] = str(out)
 
     dirs = existing_course_dirs(out, courses) if out.is_dir() else {}
+    picked = choose_courses(courses, site, dirs)
+    print(f"\n{len(picked)} course(s) selected, downloading to {out}")
+    print(f"Run  {APP}  to download them, or  {APP} --dry-run  to see what it would fetch.")
+
+
+def choose_courses(courses, site, dirs):
+    """Ask which courses to download and store the choice in site."""
     ids = [c["id"] for c in courses]
     picked = (set(site.get("courses") or []) & set(ids)) or {
         c["id"] for c in courses if is_current(c) or c["id"] in dirs
@@ -334,21 +354,16 @@ def setup_downloads(base, token, info, site):
 
     site["courses"] = sorted(picked)
     site["courses_seen"] = sorted(ids)
-    print(f"\n{len(picked)} course(s) selected, downloading to {out}")
-    print(f"Run  {APP}  to download them, or  {APP} --dry-run  to see what it would fetch.")
+    return picked
 
 
 def get_token(base, user, password, service):
     if not base.lower().startswith("https://"):
         die("password login needs an https:// URL, otherwise your password is sent unencrypted.")
     try:
-        r = requests.post(
-            f"{base}/login/token.php",
-            data={"username": user, "password": password, "service": service},
-            timeout=60,
-        )
-        d = r.json()
-    except requests.RequestException as e:
+        d = post_form(f"{base}/login/token.php",
+                      {"username": user, "password": password, "service": service})
+    except OSError as e:
         die(f"could not reach {base}: {e}")
     except ValueError:
         die("login/token.php did not return JSON. Check the site URL.")
@@ -361,12 +376,21 @@ def get_token(base, user, password, service):
     return d["token"]
 
 
+def moodle_error(data):
+    """Moodle's error message if data is a Moodle error response, else None."""
+    try:
+        d = json.loads(data)
+    except ValueError:
+        return None
+    if isinstance(d, dict) and "errorcode" in d:
+        return f"{d['errorcode']} - {d.get('error') or d.get('message') or ''}".strip(" -")
+    return None
+
+
 class Moodle:
     def __init__(self, base, token):
         self.base = base.rstrip("/")
         self.token = token
-        self.s = requests.Session()
-        self.s.headers["User-Agent"] = f"{APP}/{__version__}"
 
     def redact(self, text):
         return redact(text, self.token)
@@ -374,14 +398,11 @@ class Moodle:
     def call(self, fn, **params):
         """Call a web service function; failures raise RuntimeError."""
         try:
-            r = self.s.post(
+            data = post_form(
                 f"{self.base}/webservice/rest/server.php",
-                data={"wstoken": self.token, "wsfunction": fn, "moodlewsrestformat": "json", **params},
-                timeout=60,
+                {"wstoken": self.token, "wsfunction": fn, "moodlewsrestformat": "json", **params},
             )
-            r.raise_for_status()
-            data = r.json()
-        except (requests.RequestException, ValueError) as e:
+        except (OSError, ValueError) as e:
             raise RuntimeError(f"{fn}: {self.redact(e)}") from None
         if isinstance(data, dict) and "exception" in data:
             raise RuntimeError(f"{fn}: {data.get('errorcode')} - {data.get('message')}")
@@ -393,15 +414,16 @@ class Moodle:
         sep = "&" if "?" in url else "?"
         tmp = dest.with_name(dest.name + ".part")
         try:
-            with self.s.get(f"{url}{sep}token={self.token}", stream=True, timeout=120) as r:
-                r.raise_for_status()
-                if "json" in r.headers.get("Content-Type", ""):
-                    raise RuntimeError(
-                        f"server returned an error instead of a file: {self.redact(r.text[:200])}"
-                    )
+            with http_open(f"{url}{sep}token={self.token}", timeout=120) as r:
+                head = b""
+                if "json" in r.headers.get("Content-Type", ""):  # .json/.ipynb files, or a Moodle error
+                    head = r.read(1 << 16)
+                    err = moodle_error(head)
+                    if err:
+                        raise RuntimeError(f"Moodle refused the file: {self.redact(err)}")
                 with open(tmp, "wb") as f:
-                    for chunk in r.iter_content(1 << 16):
-                        f.write(chunk)
+                    f.write(head)
+                    shutil.copyfileobj(r, f, 1 << 16)
             tmp.replace(dest)
         except BaseException:
             tmp.unlink(missing_ok=True)
@@ -824,6 +846,7 @@ def main():
     ap.add_argument("--refresh", action="store_true", help="only courses already downloaded in --out")
     ap.add_argument("--dry-run", action="store_true", help="show new/updated files, download nothing")
     ap.add_argument("--list", action="store_true", help="list courses and exit")
+    ap.add_argument("--select", action="store_true", help="choose which courses to download")
     ap.add_argument("--delay", type=float, default=0.2, help="seconds between downloads")
     ap.add_argument("--version", action="version", version=f"{APP} {__version__}")
     a = ap.parse_args()
@@ -841,7 +864,7 @@ def main():
         init(base, a.user, a.service)
         return
 
-    site = cfg.get("sites", {}).get(base, {})
+    site = cfg.setdefault("sites", {}).setdefault(base, {})
     token = a.token or site.get("token")
     if not token:
         if not a.user:
@@ -871,6 +894,13 @@ def main():
     dirs = existing_course_dirs(out, courses) if out.is_dir() else {}
     selected = set(site.get("courses") or [])
 
+    if a.select:
+        if not sys.stdin.isatty():
+            die("--select asks you questions, so run it in a terminal.")
+        picked = choose_courses(courses, site, dirs)
+        save_config(cfg)
+        print(f"\n{len(picked)} course(s) selected. Run  {APP}  to download them.")
+        return
     if a.list:
         for c in courses:
             flags = [f for f, on in (("selected", c["id"] in selected), ("downloaded", c["id"] in dirs)) if on]
@@ -892,18 +922,18 @@ def main():
             courses = [c for c in courses if c["id"] in selected]
             if not courses:
                 die(f"none of your selected courses are in your course list any more. "
-                    f"Pick again with:  {APP} --init")
+                    f"Pick again with:  {APP} --select")
             seen = set(site.get("courses_seen") or []) | selected
             new = [c for c in enrolled if c["id"] not in seen and c["id"] not in dirs and is_current(c)]
             if new:
                 print(f"note: new course(s) not selected: {', '.join(c.get('fullname') or str(c['id']) for c in new)}."
-                      f" Add them with:  {APP} --init")
+                      f" Add them with:  {APP} --select")
         elif dirs:
-            print(f"No courses selected yet (pick them with  {APP} --init); "
+            print(f"No courses selected yet (pick them with  {APP} --select); "
                   f"updating the course folders in {out.resolve()}.")
             courses = [c for c in courses if c["id"] in dirs]
         else:
-            die(f"no courses selected. Pick them with  {APP} --init , or use --course ID or --all.")
+            die(f"no courses selected. Pick them with  {APP} --select , or use --course ID or --all.")
     if a.refresh:
         courses = [c for c in courses if c["id"] in dirs]
         if not courses:
